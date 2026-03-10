@@ -39,6 +39,11 @@ class EnvConfig {
   static const double hybridClusterRadius = 12.0;
   static const double hybridTurnAngle = 30.0;
 
+  // ── Best Path Engine (7-stage pipeline) ─────────────────────────────────
+  static const double bpOnRoadThreshold = 20.0;
+  static const double bpClusterRadius = 12.0;
+  static const double bpTurnAngle = 30.0;
+
   // ── Turn-Aware (EC11: sharp turn corner cutting) ─────────────────────────
   static const double turnBearingThreshold = 20.0;
   static const double turnMinDistanceMultiplier = 0.5;
