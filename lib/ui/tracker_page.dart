@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import '../controller/tracking_controller.dart';
+import '../models/track_point.dart';
 import '../services/location_service.dart';
 import '../services/user_session.dart';
 
@@ -318,6 +319,18 @@ class _TrackerPageState extends State<TrackerPage> with WidgetsBindingObserver {
               left: 16,
               child: _buildGpsSignalIndicator(),
             ),
+
+          // Edge case status indicator (signal loss, building, metro, stop)
+          if (_ctrl.isTracking && _ctrl.edgeCaseStatusText.isNotEmpty)
+            Positioned(
+              top: MediaQuery.of(context).padding.top + 116,
+              left: 16,
+              child: _buildEdgeCaseStatusBadge(),
+            ),
+
+          // Metro / Manual Stop mode controls
+          if (_ctrl.isTracking)
+            Positioned(bottom: 140, right: 16, child: _buildModeControls()),
 
           // GPS warm-up overlay
           if (_ctrl.isGpsWarming) _buildWarmupOverlay(),
@@ -724,6 +737,147 @@ class _TrackerPageState extends State<TrackerPage> with WidgetsBindingObserver {
                   color: Colors.white,
                   fontWeight: FontWeight.bold,
                 ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEdgeCaseStatusBadge() {
+    final text = _ctrl.edgeCaseStatusText;
+    Color bgColor;
+    if (_ctrl.inSignalLoss) {
+      bgColor = Colors.red.shade700;
+    } else if (_ctrl.inBuilding) {
+      bgColor = Colors.orange.shade700;
+    } else {
+      bgColor = Colors.grey;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.info_outline, size: 14, color: Colors.white),
+          const SizedBox(width: 4),
+          Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildModeControls() {
+    final mode = _ctrl.userMode;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // ── Metro Mode Button ──
+        _buildModeButton(
+          icon: Icons.subway,
+          label: mode == UserTrackingMode.metro ? 'Alight' : 'Metro',
+          color: mode == UserTrackingMode.metro
+              ? Colors.deepPurple
+              : Colors.blueGrey,
+          isActive: mode == UserTrackingMode.metro,
+          onTap: () {
+            if (mode == UserTrackingMode.metro) {
+              _ctrl.endMetroMode();
+            } else if (mode == UserTrackingMode.normal) {
+              _ctrl.startMetroMode();
+            }
+          },
+          disabled: mode == UserTrackingMode.manualStop,
+        ),
+        const SizedBox(height: 8),
+        // ── Manual Stop Button ──
+        _buildModeButton(
+          icon: mode == UserTrackingMode.manualStop
+              ? Icons.play_arrow
+              : Icons.pause,
+          label: mode == UserTrackingMode.manualStop ? 'Resume' : 'Stop',
+          color: mode == UserTrackingMode.manualStop
+              ? Colors.green.shade700
+              : Colors.blueGrey,
+          isActive: mode == UserTrackingMode.manualStop,
+          onTap: () {
+            if (mode == UserTrackingMode.manualStop) {
+              _ctrl.endManualStop();
+            } else if (mode == UserTrackingMode.normal) {
+              _ctrl.startManualStop();
+            }
+          },
+          disabled: mode == UserTrackingMode.metro,
+        ),
+      ],
+    );
+  }
+
+  Widget _buildModeButton({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required bool isActive,
+    required VoidCallback onTap,
+    bool disabled = false,
+  }) {
+    return GestureDetector(
+      onTap: disabled ? null : onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(
+          color: disabled
+              ? Colors.grey.shade300
+              : isActive
+              ? color
+              : Colors.white,
+          borderRadius: BorderRadius.circular(20),
+          border: Border.all(color: disabled ? Colors.grey : color, width: 2),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.15),
+              blurRadius: 4,
+              offset: const Offset(0, 2),
+            ),
+          ],
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 18,
+              color: disabled
+                  ? Colors.grey
+                  : isActive
+                  ? Colors.white
+                  : color,
+            ),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.bold,
+                color: disabled
+                    ? Colors.grey
+                    : isActive
+                    ? Colors.white
+                    : color,
               ),
             ),
           ],

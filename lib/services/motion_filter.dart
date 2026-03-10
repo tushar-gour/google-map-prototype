@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import '../models/track_point.dart';
 import '../config/env_config.dart';
 import 'kalman_filter.dart';
+import 'edge_case_manager.dart';
 
 //
 
@@ -30,6 +31,7 @@ class MotionFilterService {
   final KalmanFilter2D _kalman;
 
   final StopDetector _stopDetector = StopDetector();
+  final EdgeCaseManager _edgeCaseManager = EdgeCaseManager();
 
   /// Track whether we already emitted the anchor point for the current stop
   bool _anchorEmitted = false;
@@ -44,6 +46,9 @@ class MotionFilterService {
   int rejectedBearing = 0;
   int rejectedMedian = 0;
   int frozenByStop = 0;
+  int suppressedByUserMode = 0;
+  int suppressedBySignalLoss = 0;
+  int suppressedByBuilding = 0;
 
   TransportMode _detectedMode = TransportMode.unknown;
   final List<double> _recentSpeeds = [];
@@ -65,6 +70,26 @@ class MotionFilterService {
 
   TrackPoint? process(TrackPoint raw) {
     totalProcessed++;
+
+    // ── EC2/EC17: User-activated mode suppression ──────────────────────────
+    if (_edgeCaseManager.shouldSuppressGps) {
+      suppressedByUserMode++;
+      return null;
+    }
+
+    // ── EC7/EC16: Signal loss / tunnel detection ───────────────────────────
+    final signalStatus = _edgeCaseManager.updateSignalStatus(raw);
+    if (signalStatus == SignalStatus.noSignal) {
+      suppressedBySignalLoss++;
+      return null;
+    }
+
+    // ── EC6: Building entry/exit detection ─────────────────────────────────
+    final inBuilding = _edgeCaseManager.checkBuildingEntry(raw);
+    if (inBuilding) {
+      suppressedByBuilding++;
+      return null;
+    }
 
     if (raw.accuracy > maxAccuracy && raw.accuracy > 0) {
       rejectedAccuracy++;
@@ -230,6 +255,24 @@ class MotionFilterService {
       }
     }
 
+    // ── EC11: Turn-aware moving average ──────────────────────────────────
+    // Clear MA buffer when bearing changes sharply so the average doesn't
+    // drag the path through the building at corners.
+    bool atTurn = false;
+    if (_lastAccepted != null && dist > 3.0) {
+      final newBearing = _bearing(
+        _lastAccepted!.latitude,
+        _lastAccepted!.longitude,
+        finalLat,
+        finalLng,
+      );
+      atTurn = _edgeCaseManager.isSharpTurn(newBearing);
+      if (atTurn) {
+        _maBuffer.clear();
+        debugPrint('🔄 Turn detected — MA buffer cleared');
+      }
+    }
+
     _maBuffer.add(_LatLng(finalLat, finalLng));
     if (_maBuffer.length > movingAverageWindow) {
       _maBuffer.removeAt(0);
@@ -243,6 +286,12 @@ class MotionFilterService {
           _maBuffer.length;
     }
 
+    // ── EC14: Adaptive min distance per transport mode ─────────────────
+    // ── EC11: Halve min distance at turns to capture the apex ──────────
+    final effectiveMinDist = _edgeCaseManager.getEffectiveMinDistance(
+      _detectedMode,
+      atTurn,
+    );
     if (_lastAccepted != null) {
       final finalDist = _haversine(
         _lastAccepted!.latitude,
@@ -250,7 +299,7 @@ class MotionFilterService {
         finalLat,
         finalLng,
       );
-      if (finalDist < minDistanceMeters &&
+      if (finalDist < effectiveMinDist &&
           _consecutiveRejects < _maxConsecutiveRejects) {
         return null;
       }
@@ -325,6 +374,7 @@ class MotionFilterService {
     _maBuffer.clear();
     _kalman.reset();
     _stopDetector.reset();
+    _edgeCaseManager.reset();
     _recentSpeeds.clear();
     _detectedMode = TransportMode.unknown;
     totalProcessed = 0;
@@ -337,6 +387,9 @@ class MotionFilterService {
     rejectedBearing = 0;
     rejectedMedian = 0;
     frozenByStop = 0;
+    suppressedByUserMode = 0;
+    suppressedBySignalLoss = 0;
+    suppressedByBuilding = 0;
   }
 
   Map<String, int> get stats => {
@@ -350,6 +403,9 @@ class MotionFilterService {
     'rejectedBearing': rejectedBearing,
     'rejectedMedian': rejectedMedian,
     'frozenByStop': frozenByStop,
+    'suppressedByUserMode': suppressedByUserMode,
+    'suppressedBySignalLoss': suppressedBySignalLoss,
+    'suppressedByBuilding': suppressedByBuilding,
   };
 
   static double _haversine(double lat1, double lng1, double lat2, double lng2) {

@@ -4,80 +4,84 @@ import 'package:google_maps_flutter/google_maps_flutter.dart';
 import '../config/env_config.dart';
 
 // ═══════════════════════════════════════════════════════════════════════════════
-//  HYBRID PATH RECONSTRUCTION
+//  HYBRID PATH RECONSTRUCTION — with full edge-case handling
 //
 //  Combines raw GPS, filtered/smoothed, and road-snapped data to produce
-//  the single most accurate path. The algorithm:
+//  the single most accurate path. Handles:
 //
+//  EC4  — Mid-road crossing detection (keeps straight line, no snap)
+//  EC5  — Sidewalk offset detection (uses filtered when offset is consistent)
+//  EC7  — Tunnel/gap bridging (straight-line bridge)
+//  EC10 — Narrow parallel streets (detour ratio guard)
+//  EC12 — Park/off-road (uses filtered when snap deviation is high)
+//
+//  Pipeline:
 //  1. CLUSTER  — merge stationary points within a radius into one centroid
-//  2. CLASSIFY — tag each segment as on-road or off-road based on how far
-//                snap moved the point vs. the filtered point
-//  3. ASSEMBLE — use snapped coords for on-road, filtered for off-road
-//  4. TURNS    — detect significant bearing changes and anchor those points
-//  5. SMOOTH   — light Douglas-Peucker + moving average for visual quality
+//  2. CLASSIFY — tag each segment with type (on-road, off-road, crossing,
+//                sidewalk, gap-bridge)
+//  3. ASSEMBLE — choose best source per classification
+//  4. DETOUR   — guard against snap sending path around entire blocks
+//  5. TURNS    — detect significant bearing changes and anchor those points
+//  6. SMOOTH   — light moving average for visual quality (turn-aware)
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/// Segment classification types
+enum SegmentType { onRoad, offRoad, crossing, sidewalk, gapBridge, stationary }
+
 class HybridPathService {
-  /// Max distance (m) between raw/filtered and snapped point to consider
-  /// the segment "on road". Beyond this the snapper is likely wrong
-  /// (flyover, footpath, mid-road crossing, etc.).
   static const double onRoadMaxSnapDist = EnvConfig.hybridOnRoadThreshold;
-
-  /// Radius (m) within which consecutive points are collapsed into one
-  /// cluster centroid.
   static const double clusterRadius = EnvConfig.hybridClusterRadius;
-
-  /// Minimum bearing change (degrees) to treat a point as a turn anchor.
   static const double turnAngleThreshold = EnvConfig.hybridTurnAngle;
 
-  /// Build the best-estimate path from all three data sources.
-  ///
-  /// [filtered] — Kalman-smoothed points (the user's actual positions).
-  /// [snapped]  — Google Roads API snapped points (on-road fit).
-  /// [raw]      — Original GPS readings (for cluster detection).
-  ///
-  /// Returns the hybrid "best" path as a list of [LatLng].
   List<LatLng> buildBestPath({
     required List<LatLng> raw,
     required List<LatLng> filtered,
     required List<LatLng> snapped,
+    List<LatLng>? gapBridgePoints,
   }) {
     if (filtered.length < 2) return List.of(filtered);
     if (snapped.isEmpty) return List.of(filtered);
 
-    // ── Step 1: Cluster raw points ────────────────────────────────────────
+    // ── Step 1: Cluster filtered points ──────────────────────────────────
     final clustered = _clusterPoints(filtered, clusterRadius);
     debugPrint(
       '🔗 Hybrid: ${filtered.length} filtered → '
       '${clustered.length} clustered',
     );
 
-    // ── Step 2: Classify each clustered point as on/off road ─────────────
+    // ── Step 2: Classify each segment ────────────────────────────────────
     final classified = _classifySegments(clustered, snapped);
 
-    // ── Step 3: Assemble hybrid path ─────────────────────────────────────
+    // ── Step 3: Assemble hybrid path based on classification ─────────────
     final hybrid = _assembleHybrid(classified, snapped);
 
-    // ── Step 4: Detect and anchor turns ──────────────────────────────────
-    final withTurns = _anchorTurns(hybrid, turnAngleThreshold);
+    // ── Step 4: Detour ratio guard ───────────────────────────────────────
+    final guarded = _applyDetourGuard(hybrid, filtered);
 
-    // ── Step 5: Final smooth ─────────────────────────────────────────────
+    // ── Step 5: Detect and anchor turns ──────────────────────────────────
+    final withTurns = _anchorTurns(guarded, turnAngleThreshold);
+
+    // ── Step 6: Final smooth (turn-aware) ────────────────────────────────
     final smoothed = _smoothPath(withTurns);
 
-    debugPrint(
-      '🔗 Hybrid path: ${smoothed.length} points '
-      '(on-road: ${classified.where((c) => c.onRoad).length}, '
-      'off-road: ${classified.where((c) => !c.onRoad).length})',
-    );
+    // Insert gap bridge points if any
+    final result = gapBridgePoints != null && gapBridgePoints.isNotEmpty
+        ? _insertGapBridge(smoothed, gapBridgePoints)
+        : smoothed;
 
-    return smoothed;
+    final typeCounts = <SegmentType, int>{};
+    for (final c in classified) {
+      typeCounts[c.type] = (typeCounts[c.type] ?? 0) + 1;
+    }
+    debugPrint('🔗 Hybrid path: ${result.length} points — $typeCounts');
+
+    return result;
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
   //  STEP 1 — CLUSTERING
   // ═══════════════════════════════════════════════════════════════════════════
 
-  /// Merge consecutive points within [radius] metres into single centroids.
   List<LatLng> _clusterPoints(List<LatLng> points, double radius) {
     if (points.isEmpty) return [];
     final result = <LatLng>[];
@@ -93,10 +97,8 @@ class HybridPathService {
       );
 
       if (dist <= radius) {
-        // Still inside the cluster radius
         cluster.add(points[i]);
       } else {
-        // Emit cluster centroid and start new cluster
         result.add(_centroid(cluster));
         cluster
           ..clear()
@@ -104,7 +106,6 @@ class HybridPathService {
       }
     }
 
-    // Emit last cluster
     if (cluster.isNotEmpty) {
       result.add(_centroid(cluster));
     }
@@ -123,7 +124,7 @@ class HybridPathService {
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  STEP 2 — ON-ROAD / OFF-ROAD CLASSIFICATION
+  //  STEP 2 — SEGMENT CLASSIFICATION (EC4, EC5, EC12)
   // ═══════════════════════════════════════════════════════════════════════════
 
   List<_ClassifiedPoint> _classifySegments(
@@ -132,9 +133,11 @@ class HybridPathService {
   ) {
     final result = <_ClassifiedPoint>[];
 
-    for (final pt in clustered) {
-      // Find the nearest snapped point
-      final nearestSnap = _findNearest(pt, snapped);
+    for (int i = 0; i < clustered.length; i++) {
+      final pt = clustered[i];
+
+      // Find nearest snapped point (edge-aware: perpendicular to segment)
+      final nearestSnap = _findNearestOnEdge(pt, snapped);
       final snapDist = _haversine(
         pt.latitude,
         pt.longitude,
@@ -142,15 +145,43 @@ class HybridPathService {
         nearestSnap.longitude,
       );
 
-      // If snap moved the point less than threshold → user was on road
-      final onRoad = snapDist <= onRoadMaxSnapDist;
+      SegmentType type;
+
+      if (snapDist <= onRoadMaxSnapDist) {
+        // ── EC5: Sidewalk detection ──────────────────────────────────────
+        // If offset is consistent and > sidewalk threshold, mark as sidewalk
+        if (snapDist >= EnvConfig.sidewalkMinOffset &&
+            _isConsistentOffset(i, clustered, snapped)) {
+          type = SegmentType.sidewalk;
+        } else {
+          type = SegmentType.onRoad;
+        }
+      } else if (snapDist > EnvConfig.offRoadSnapDeviation) {
+        // ── EC12: Far from any road — off-road (park, open ground) ──────
+        type = SegmentType.offRoad;
+      } else {
+        // ── EC4: Mid-road crossing detection ────────────────────────────
+        // Short segment that goes perpendicular to the road
+        if (i > 0 &&
+            i < clustered.length - 1 &&
+            _isCrossingSegment(
+              clustered[i - 1],
+              pt,
+              clustered[i + 1],
+              snapped,
+            )) {
+          type = SegmentType.crossing;
+        } else {
+          type = SegmentType.offRoad;
+        }
+      }
 
       result.add(
         _ClassifiedPoint(
           filtered: pt,
           nearestSnapped: nearestSnap,
           snapDistance: snapDist,
-          onRoad: onRoad,
+          type: type,
         ),
       );
     }
@@ -158,11 +189,120 @@ class HybridPathService {
     return result;
   }
 
-  /// Find the nearest point in [candidates] to [target].
+  /// EC4: Check if this is a road crossing — short perpendicular segment.
+  bool _isCrossingSegment(
+    LatLng prev,
+    LatLng curr,
+    LatLng next,
+    List<LatLng> snapped,
+  ) {
+    // Segment length must be short (crossing a road is < 50m)
+    final segLen = _haversine(
+      prev.latitude,
+      prev.longitude,
+      next.latitude,
+      next.longitude,
+    );
+    if (segLen > EnvConfig.crossingMaxSegmentLength) return false;
+
+    // Find the road bearing at this point
+    final nearSnap = _findNearestOnEdge(curr, snapped);
+    final snapIdx = _findNearestIndex(nearSnap, snapped);
+    if (snapIdx <= 0 || snapIdx >= snapped.length - 1) return false;
+
+    final roadBearing = _bearing(
+      snapped[snapIdx - 1].latitude,
+      snapped[snapIdx - 1].longitude,
+      snapped[snapIdx + 1].latitude,
+      snapped[snapIdx + 1].longitude,
+    );
+
+    // User's bearing across this segment
+    final userBearing = _bearing(
+      prev.latitude,
+      prev.longitude,
+      next.latitude,
+      next.longitude,
+    );
+
+    // Check if crossing is roughly perpendicular to road
+    final angleDiff = _angleDiff(roadBearing, userBearing);
+    return angleDiff >= EnvConfig.crossingMinPerpendicularAngle &&
+        angleDiff <= (180 - EnvConfig.crossingMinPerpendicularAngle);
+  }
+
+  /// EC5: Check if nearby points have consistent offset from road (sidewalk).
+  bool _isConsistentOffset(
+    int index,
+    List<LatLng> clustered,
+    List<LatLng> snapped,
+  ) {
+    int consistent = 0;
+    int checked = 0;
+    const windowSize = 3;
+
+    for (
+      int i = max(0, index - windowSize);
+      i < min(clustered.length, index + windowSize + 1);
+      i++
+    ) {
+      final snap = _findNearestOnEdge(clustered[i], snapped);
+      final dist = _haversine(
+        clustered[i].latitude,
+        clustered[i].longitude,
+        snap.latitude,
+        snap.longitude,
+      );
+      checked++;
+      if (dist >= EnvConfig.sidewalkMinOffset && dist <= onRoadMaxSnapDist) {
+        consistent++;
+      }
+    }
+
+    // Most nearby points should also be offset (>60%)
+    return checked > 0 && consistent / checked > 0.6;
+  }
+
+  /// Find nearest point on snapped path edge (perpendicular projection).
+  LatLng _findNearestOnEdge(LatLng target, List<LatLng> snapped) {
+    if (snapped.length < 2) return _findNearest(target, snapped);
+
+    LatLng best = snapped.first;
+    double bestDist = double.infinity;
+
+    for (int i = 0; i < snapped.length - 1; i++) {
+      final projected = _projectOnSegment(target, snapped[i], snapped[i + 1]);
+      final d = _haversine(
+        target.latitude,
+        target.longitude,
+        projected.latitude,
+        projected.longitude,
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        best = projected;
+      }
+    }
+    return best;
+  }
+
+  /// Project a point onto a line segment, returning the closest point on the segment.
+  LatLng _projectOnSegment(LatLng point, LatLng a, LatLng b) {
+    final dx = b.longitude - a.longitude;
+    final dy = b.latitude - a.latitude;
+    if (dx == 0 && dy == 0) return a;
+
+    final t =
+        ((point.longitude - a.longitude) * dx +
+            (point.latitude - a.latitude) * dy) /
+        (dx * dx + dy * dy);
+    final ct = t.clamp(0.0, 1.0);
+    return LatLng(a.latitude + ct * dy, a.longitude + ct * dx);
+  }
+
   LatLng _findNearest(LatLng target, List<LatLng> candidates) {
     LatLng best = candidates.first;
     double bestDist = double.infinity;
-
     for (final c in candidates) {
       final d = _haversine(
         target.latitude,
@@ -178,27 +318,56 @@ class HybridPathService {
     return best;
   }
 
+  int _findNearestIndex(LatLng target, List<LatLng> candidates) {
+    int bestIdx = 0;
+    double bestDist = double.infinity;
+    for (int i = 0; i < candidates.length; i++) {
+      final d = _haversine(
+        target.latitude,
+        target.longitude,
+        candidates[i].latitude,
+        candidates[i].longitude,
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
   // ═══════════════════════════════════════════════════════════════════════════
   //  STEP 3 — HYBRID ASSEMBLY
   // ═══════════════════════════════════════════════════════════════════════════
 
-  /// For on-road points → use the snapped coordinate.
-  /// For off-road points → keep the filtered coordinate.
   List<LatLng> _assembleHybrid(
     List<_ClassifiedPoint> classified,
     List<LatLng> snapped,
   ) {
     final result = <LatLng>[];
 
-    for (int i = 0; i < classified.length; i++) {
-      final cp = classified[i];
-
-      if (cp.onRoad) {
-        // Use snapped position — on-road travel
-        result.add(cp.nearestSnapped);
-      } else {
-        // Off-road: use the filtered (Kalman-smoothed) position
-        result.add(cp.filtered);
+    for (final cp in classified) {
+      switch (cp.type) {
+        case SegmentType.onRoad:
+          // Use snapped position — on-road travel
+          result.add(cp.nearestSnapped);
+          break;
+        case SegmentType.crossing:
+          // EC4: Keep the filtered straight-line path for crossings
+          result.add(cp.filtered);
+          break;
+        case SegmentType.sidewalk:
+          // EC5: Keep filtered position (it's on the sidewalk, not the road)
+          result.add(cp.filtered);
+          break;
+        case SegmentType.offRoad:
+          // EC12: Keep filtered — user is in park/open ground
+          result.add(cp.filtered);
+          break;
+        case SegmentType.gapBridge:
+        case SegmentType.stationary:
+          result.add(cp.filtered);
+          break;
       }
     }
 
@@ -206,10 +375,63 @@ class HybridPathService {
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  STEP 4 — TURN ANCHORING
+  //  STEP 4 — DETOUR RATIO GUARD (EC10: narrow streets)
   // ═══════════════════════════════════════════════════════════════════════════
 
-  /// Ensure significant turns are preserved — don't smooth them away.
+  /// If the snapped path between two points is > 3× the direct distance,
+  /// the snap likely picked the wrong road or routed around a block.
+  /// Fall back to the filtered path for that segment.
+  List<LatLng> _applyDetourGuard(List<LatLng> hybrid, List<LatLng> filtered) {
+    if (hybrid.length < 3 || filtered.length < 3) return hybrid;
+
+    final result = <LatLng>[hybrid.first];
+
+    for (int i = 1; i < hybrid.length; i++) {
+      final directDist = _haversine(
+        hybrid[i - 1].latitude,
+        hybrid[i - 1].longitude,
+        hybrid[i].latitude,
+        hybrid[i].longitude,
+      );
+
+      // Check cumulative snapped distance between these two points
+      // by looking at intermediate snapped points. If we only have
+      // consecutive pairs, check their ratio.
+      if (directDist > 0) {
+        // Find corresponding filtered point
+        final filteredPt = _findNearest(hybrid[i], filtered);
+        final filteredDist = _haversine(
+          hybrid[i - 1].latitude,
+          hybrid[i - 1].longitude,
+          filteredPt.latitude,
+          filteredPt.longitude,
+        );
+
+        // If the hybrid point creates a huge detour compared to the
+        // straight line, something is wrong with the snap
+        if (directDist > 0 && filteredDist > 0) {
+          final ratio = directDist / filteredDist;
+          if (ratio > EnvConfig.detourRatioMax) {
+            debugPrint(
+              '⚠️ Detour guard: ratio=${ratio.toStringAsFixed(1)}× '
+              '(max=${EnvConfig.detourRatioMax}×) — using filtered',
+            );
+            result.add(filteredPt);
+            continue;
+          }
+        }
+      }
+
+      result.add(hybrid[i]);
+    }
+
+    return result;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  STEP 5 — TURN ANCHORING
+  // ═══════════════════════════════════════════════════════════════════════════
+
   List<LatLng> _anchorTurns(List<LatLng> path, double angleThreshold) {
     if (path.length < 3) return path;
 
@@ -234,7 +456,6 @@ class HybridPathService {
       );
       final turn = _angleDiff(bearingIn, bearingOut);
 
-      // Always keep turn points, and keep points that are far enough apart
       final distPrev = _haversine(
         result.last.latitude,
         result.last.longitude,
@@ -252,10 +473,9 @@ class HybridPathService {
   }
 
   // ═══════════════════════════════════════════════════════════════════════════
-  //  STEP 5 — FINAL SMOOTHING
+  //  STEP 6 — FINAL SMOOTHING (turn-aware)
   // ═══════════════════════════════════════════════════════════════════════════
 
-  /// Light 3-point moving average, but skip turn anchors.
   List<LatLng> _smoothPath(List<LatLng> path) {
     if (path.length <= 3) return path;
 
@@ -266,7 +486,6 @@ class HybridPathService {
       final curr = path[i];
       final next = path[i + 1];
 
-      // Check if this is a significant turn — don't smooth it
       final bearingIn = _bearing(
         prev.latitude,
         prev.longitude,
@@ -293,6 +512,29 @@ class HybridPathService {
     }
 
     result.add(path.last);
+    return result;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  GAP BRIDGING (EC7: tunnel)
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  /// Insert gap bridge points (straight line from last-before-tunnel to
+  /// first-after-tunnel) at the appropriate position in the path.
+  List<LatLng> _insertGapBridge(List<LatLng> path, List<LatLng> bridgePoints) {
+    if (bridgePoints.length < 2 || path.isEmpty) return path;
+
+    // Find where in the path the gap bridge should be inserted
+    // (nearest point to the start of the bridge)
+    final bridgeStart = bridgePoints.first;
+    int insertIdx = _findNearestIndex(bridgeStart, path);
+
+    final result = <LatLng>[];
+    result.addAll(path.sublist(0, insertIdx + 1));
+    result.addAll(bridgePoints);
+    if (insertIdx + 1 < path.length) {
+      result.addAll(path.sublist(insertIdx + 1));
+    }
     return result;
   }
 
@@ -328,17 +570,17 @@ class HybridPathService {
   static double _deg(double r) => r * 180 / pi;
 }
 
-/// Internal: a filtered point with its road classification.
+/// Internal: a filtered point with its segment classification.
 class _ClassifiedPoint {
   final LatLng filtered;
   final LatLng nearestSnapped;
   final double snapDistance;
-  final bool onRoad;
+  final SegmentType type;
 
   const _ClassifiedPoint({
     required this.filtered,
     required this.nearestSnapped,
     required this.snapDistance,
-    required this.onRoad,
+    required this.type,
   });
 }

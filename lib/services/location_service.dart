@@ -24,11 +24,11 @@ class LocationService {
 
   /// Warm-up state: collect samples before accepting
   final List<Position> _warmupSamples = [];
-  static const int _warmupMinSamples = 5;
-  static const int _warmupMaxSamples = 15;
+  static const int _warmupMinSamples = EnvConfig.warmupMinSamples;
+  static const int _warmupMaxSamples = EnvConfig.warmupMaxSamples;
   static const double _warmupTargetAccuracy = EnvConfig.maxAccuracyMeters;
   DateTime? _warmupStartTime;
-  static const Duration _warmupTimeout = Duration(seconds: 30);
+  static const Duration _warmupTimeout = EnvConfig.warmupTimeout;
 
   /// Current GPS accuracy (latest reading)
   double _currentAccuracy = 999.0;

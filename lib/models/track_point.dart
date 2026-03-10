@@ -104,6 +104,8 @@ class TrackPoint {
 
 enum PointSource { raw, filtered, snapped }
 
+enum UserTrackingMode { normal, metro, manualStop }
+
 class TrackMeta {
   final String trackId;
   final DateTime startTime;

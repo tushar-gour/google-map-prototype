@@ -8,6 +8,7 @@ import '../services/location_service.dart';
 import '../services/motion_filter.dart';
 import '../services/road_snap_service.dart';
 import '../services/hybrid_path_service.dart';
+import '../services/edge_case_manager.dart';
 import '../storage/storage_repository.dart';
 import '../sync/sync_manager.dart';
 
@@ -16,6 +17,7 @@ class TrackingController extends ChangeNotifier {
   final MotionFilterService _motionFilter = MotionFilterService();
   final RoadSnapService _roadSnapService = RoadSnapService();
   final HybridPathService _hybridPathService = HybridPathService();
+  final EdgeCaseManager _edgeCaseManager = EdgeCaseManager();
   final StorageRepository _storage = StorageRepository();
   final SyncManager _syncManager = SyncManager();
   final _uuid = const Uuid();
@@ -28,6 +30,10 @@ class TrackingController extends ChangeNotifier {
   final List<LatLng> _filteredPoints = [];
   List<LatLng> _snappedPoints = [];
   List<LatLng> _bestPoints = [];
+
+  final List<LatLng> _gapBridgePoints = [];
+
+  final List<List<LatLng>> _metroSegments = [];
 
   double _totalDistanceM = 0;
   StreamSubscription<TrackPoint>? _locationSub;
@@ -49,12 +55,15 @@ class TrackingController extends ChangeNotifier {
   int get pendingSyncCount => _syncManager.pendingCount;
   String? get lastSyncError => _lastSyncError;
 
-  /// GPS status properties
   bool get isGpsWarming =>
       _locationService.isListening && !_locationService.isWarmedUp;
   double get currentGpsAccuracy => _locationService.currentAccuracy;
   GpsSignalQuality get gpsSignalQuality => _locationService.signalQuality;
   bool get isPreciseLocationMode => _locationService.isPreciseMode;
+
+  UserTrackingMode get userMode => _edgeCaseManager.userMode;
+  bool get inSignalLoss => _edgeCaseManager.inSignalLoss;
+  bool get inBuilding => _edgeCaseManager.inBuilding;
 
   String get distanceText {
     final km = _totalDistanceM / 1000;
@@ -72,6 +81,20 @@ class TrackingController extends ChangeNotifier {
   }
 
   String get modeText {
+    // Show user-activated mode if active
+    switch (_edgeCaseManager.userMode) {
+      case UserTrackingMode.metro:
+        return '🚇 Metro';
+      case UserTrackingMode.manualStop:
+        final dur = _edgeCaseManager.manualStopDuration;
+        if (dur != null) {
+          return '⏸ Stopped ${dur.inMinutes}m';
+        }
+        return '⏸ Stopped';
+      case UserTrackingMode.normal:
+        break;
+    }
+
     switch (_motionFilter.detectedMode) {
       case TransportMode.walking:
         return '🚶 Walking';
@@ -84,6 +107,12 @@ class TrackingController extends ChangeNotifier {
       default:
         return '—';
     }
+  }
+
+  String get edgeCaseStatusText {
+    if (_edgeCaseManager.inSignalLoss) return '📡 Signal Lost';
+    if (_edgeCaseManager.inBuilding) return '🏢 Inside Building';
+    return '';
   }
 
   Future<void> init() async {
@@ -109,10 +138,14 @@ class TrackingController extends ChangeNotifier {
     if (error != null) return error;
 
     _motionFilter.reset();
+    _edgeCaseManager.reset();
     _rawPoints.clear();
     _filteredPoints.clear();
     _snappedPoints.clear();
     _bestPoints.clear();
+    _gapBridgePoints.clear();
+    _metroSegments.clear();
+    _lastFilteredTime = null;
     _totalDistanceM = 0;
 
     final trackId = _uuid.v4();
@@ -140,6 +173,8 @@ class TrackingController extends ChangeNotifier {
     return null;
   }
 
+  DateTime? _lastFilteredTime;
+
   void _onRawPoint(TrackPoint raw) {
     _rawPoints.add(LatLng(raw.latitude, raw.longitude));
     _storage.saveRawPoint(raw);
@@ -153,9 +188,34 @@ class TrackingController extends ChangeNotifier {
     final filtered = _motionFilter.process(raw);
 
     if (filtered == null) {
+      // Check if we should notify for status changes
+      // (signal loss, building entry, etc.)
       notifyListeners();
       return;
     }
+
+    // ── EC7/EC16: Gap bridging — if a large time+distance gap occurred ───
+    if (_lastFilteredTime != null && _filteredPoints.isNotEmpty) {
+      final lastFiltered = _filteredPoints.last;
+      final distFromLast = MotionFilterService.distanceBetween(
+        lastFiltered.latitude,
+        lastFiltered.longitude,
+        filtered.latitude,
+        filtered.longitude,
+      );
+      final timeFromLast = filtered.timestamp.difference(_lastFilteredTime!);
+
+      // If we jumped a large distance and time gap, bridge it
+      if (distFromLast > 50 && timeFromLast > EnvConfig.gpsGapThreshold) {
+        final bridge = _edgeCaseManager.bridgeGap(
+          lastFiltered,
+          LatLng(filtered.latitude, filtered.longitude),
+        );
+        _gapBridgePoints.addAll(bridge);
+        debugPrint('🌉 Gap bridged: ${bridge.length} points');
+      }
+    }
+    _lastFilteredTime = filtered.timestamp;
 
     if (_filteredPoints.isNotEmpty) {
       final segmentDist = MotionFilterService.distanceBetween(
@@ -165,8 +225,6 @@ class TrackingController extends ChangeNotifier {
         filtered.longitude,
       );
 
-      // Only accumulate distance for genuine movement, not GPS jitter.
-      // Segments smaller than the stationary radius are noise.
       if (segmentDist >= EnvConfig.stationaryRadiusMeters) {
         _totalDistanceM += segmentDist;
       }
@@ -187,6 +245,66 @@ class TrackingController extends ChangeNotifier {
 
     notifyListeners();
   }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  EC2: METRO MODE
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  void startMetroMode() {
+    if (!_isTracking) return;
+    final currentPos = _filteredPoints.isNotEmpty
+        ? _filteredPoints.last
+        : (_rawPoints.isNotEmpty ? _rawPoints.last : null);
+    if (currentPos == null) return;
+
+    _edgeCaseManager.startMetroMode(currentPos);
+    notifyListeners();
+  }
+
+  void endMetroMode() {
+    if (!_isTracking) return;
+    final currentPos = _filteredPoints.isNotEmpty
+        ? _filteredPoints.last
+        : (_rawPoints.isNotEmpty ? _rawPoints.last : null);
+    if (currentPos == null) {
+      _edgeCaseManager.endMetroMode(
+        _edgeCaseManager.metroBoardingPoint ?? const LatLng(0, 0),
+      );
+      notifyListeners();
+      return;
+    }
+
+    final segment = _edgeCaseManager.endMetroMode(currentPos);
+    _metroSegments.add([segment.boarding, segment.alighting]);
+
+    // Add the alighting point as a filtered point to continue the path
+    _filteredPoints.add(segment.alighting);
+    notifyListeners();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  EC17: MANUAL STOP
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  void startManualStop() {
+    if (!_isTracking) return;
+    final currentPos = _filteredPoints.isNotEmpty
+        ? _filteredPoints.last
+        : (_rawPoints.isNotEmpty ? _rawPoints.last : null);
+    if (currentPos == null) return;
+
+    _edgeCaseManager.startManualStop(currentPos);
+    notifyListeners();
+  }
+
+  void endManualStop() {
+    _edgeCaseManager.endManualStop();
+    notifyListeners();
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  //  STOP / SNAP / HYBRID
+  // ═══════════════════════════════════════════════════════════════════════════
 
   Future<void> stopTracking() async {
     await _locationSub?.cancel();
@@ -230,12 +348,21 @@ class TrackingController extends ChangeNotifier {
       if (snapped.isNotEmpty && snapped.length >= 2) {
         _snappedPoints = snapped;
 
-        // Build hybrid best-path combining all three sources
+        // Build hybrid best-path with gap bridge points
         _bestPoints = _hybridPathService.buildBestPath(
           raw: _rawPoints,
           filtered: _filteredPoints,
           snapped: _snappedPoints,
+          gapBridgePoints: _gapBridgePoints.isNotEmpty
+              ? _gapBridgePoints
+              : null,
         );
+
+        // Append metro segments as straight lines
+        for (final segment in _metroSegments) {
+          _bestPoints.addAll(segment);
+        }
+
         debugPrint(
           '🔗 Best path: ${_bestPoints.length} points '
           '(raw=${_rawPoints.length}, filtered=${_filteredPoints.length}, '
